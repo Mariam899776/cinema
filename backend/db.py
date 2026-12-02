@@ -51,6 +51,8 @@ CREATE TABLE IF NOT EXISTS orders (
   created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS order_items (
   order_id INTEGER NOT NULL REFERENCES orders(id), combo_id INTEGER NOT NULL, qty INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
 # slug, title, category, genre label, duration, rating, score, description, poster, times
@@ -137,6 +139,8 @@ def migrate(con):
     # add user_id to old bookings tables (pre-auth deploys)
     if _has_column(cur, "bookings", "id") and not _has_column(cur, "bookings", "user_id"):
         cur.execute("ALTER TABLE bookings ADD COLUMN user_id INTEGER")
+    if _has_column(cur, "bookings", "id") and not _has_column(cur, "bookings", "status"):
+        cur.execute("ALTER TABLE bookings ADD COLUMN status TEXT NOT NULL DEFAULT 'received'")
     # one-time catalog swap: drop the fictional demo catalog
     cur.execute("SELECT COUNT(*) FROM movies WHERE slug = 'neon-oasis'")
     if cur.fetchone()[0]:

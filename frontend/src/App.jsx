@@ -3,6 +3,7 @@ import Booking from './components/Booking.jsx'
 import Auth from './components/Auth.jsx'
 import SnackOrder from './components/SnackOrder.jsx'
 import Account from './components/Account.jsx'
+import Admin from './components/Admin.jsx'
 
 const egp = n => n.toLocaleString('en-EG') + ' EGP'
 
@@ -125,6 +126,8 @@ export default function App() {
       </main>
     ) : view === '#/account' && user ? (
       <main className="auth-page"><Account user={user} /></main>
+    ) : view === '#/admin' ? (
+      <main className="auth-page admin-page"><Admin /></main>
     ) : (<>
       <section className="hero" id="top">
         <div className="hero-bg" style={{ backgroundImage: 'url(/img/hero.jpg)' }}></div>
@@ -191,6 +194,7 @@ export default function App() {
       <footer className="footer">
         <span className="logo">CINE<span>MA</span></span>
         <p>Address: Cairo, Egypt · Open daily 12:00 PM – 11:30 PM</p>
+        <a className="footer-admin" href="#/admin">Admin</a>
       </footer>
     </>)}
 

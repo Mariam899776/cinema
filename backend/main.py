@@ -1,13 +1,43 @@
 """Cinema - FastAPI backend: REST API + serves the built React frontend."""
-import os, re, random, datetime
+import os, re, random, datetime, smtplib, threading, secrets, time, collections
 from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from typing import Dict, List, Optional
 
 from . import db
 
-app = FastAPI(title="Cinema API", version="2.0.0")
+app = FastAPI(title="Cinema API", version="2.1.0")
+app.add_middleware(GZipMiddleware, minimum_size=1000)
+
+@app.middleware("http")
+async def cache_static(request: Request, call_next):
+    resp = await call_next(request)
+    p = request.url.path
+    if request.method == "GET" and (p.startswith("/assets/") or p.startswith("/img/")):
+        resp.headers["Cache-Control"] = "public, max-age=86400" if p.startswith("/img/") else "public, max-age=604800, immutable"
+    return resp
+
+# ---------- rate limiting (per client IP, in-memory sliding window) ----------
+_hits = collections.defaultdict(collections.deque)
+_hits_lock = threading.Lock()
+
+def rate_limit(request: Request, bucket: str, max_hits: int, window: int):
+    ip = request.client.host if request.client else "?"
+    fwd = request.headers.get("x-forwarded-for")
+    if fwd: ip = fwd.split(",")[0].strip()
+    key = f"{bucket}:{ip}"
+    now = time.monotonic()
+    with _hits_lock:
+        dq = _hits[key]
+        while dq and now - dq[0] > window: dq.popleft()
+        if len(dq) >= max_hits:
+            raise HTTPException(429, "Too many requests. Wait a minute and try again.")
+        dq.append(now)
+        if len(_hits) > 5000:  # bound memory
+            for k in [k for k, v in _hits.items() if not v or now - v[-1] > window][:1000]:
+                _hits.pop(k, None)
 
 ROWS = ["A", "B", "C", "D", "E", "F"]
 COLS = 10
@@ -19,6 +49,125 @@ PHONE_RE = re.compile(r"[\d+\-\s]{8,20}")
 @app.on_event("startup")
 def startup():
     db.init_and_seed()
+
+# ---------- alert email ----------
+def send_alert(subject, body):
+    """Fire-and-forget Gmail alert; silently off until GMAIL_USER/GMAIL_APP_PASSWORD/NOTIFY_EMAIL are set."""
+    sender = os.environ.get("GMAIL_USER")
+    pw = os.environ.get("GMAIL_APP_PASSWORD")
+    to = os.environ.get("NOTIFY_EMAIL")
+    if not (sender and pw and to):
+        return
+    def _send():
+        try:
+            msg = ("From: %s\r\nTo: %s\r\nSubject: %s\r\n"
+                   "Content-Type: text/plain; charset=utf-8\r\n\r\n%s" % (sender, to, subject, body)).encode("utf-8")
+            with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as s:
+                s.login(sender, pw)
+                s.sendmail(sender, [to], msg)
+        except Exception as e:
+            print("alert email failed:", e)
+    threading.Thread(target=_send, daemon=True).start()
+
+# ---------- admin ----------
+ADMIN_COOKIE = "cinema_admin"
+ADMIN_STATUSES = ("received", "done", "cancelled")
+
+def _get_setting(cur, key):
+    cur.execute(db.q("SELECT value FROM settings WHERE key = %s"), (key,))
+    r = cur.fetchone()
+    return r[0] if r else None
+
+def _set_setting(cur, key, value):
+    cur.execute(db.q("INSERT INTO settings (key, value) VALUES (%s, %s) "
+                     "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"), (key, value))
+
+def admin_ok(request: Request):
+    tok = request.cookies.get(ADMIN_COOKIE, "")
+    if not tok: return False
+    con = db.connect(); cur = con.cursor()
+    saved = _get_setting(cur, "admin_session")
+    con.close()
+    return bool(saved) and secrets.compare_digest(saved, tok)
+
+class AdminLoginIn(BaseModel):
+    password: str = Field(min_length=6, max_length=100)
+
+@app.get("/api/admin/me")
+def admin_me(request: Request):
+    con = db.connect(); cur = con.cursor()
+    has_pw = bool(_get_setting(cur, "admin_password_hash"))
+    con.close()
+    return {"logged_in": admin_ok(request), "password_set": has_pw}
+
+@app.post("/api/admin/login")
+def admin_login(inp: AdminLoginIn, response: Response, request: Request):
+    rate_limit(request, "login", 10, 300)
+    con = db.connect(); cur = con.cursor()
+    saved = _get_setting(cur, "admin_password_hash")
+    first_run = not saved
+    if saved:
+        if not db.verify_password(inp.password, saved):
+            con.close()
+            raise HTTPException(401, "wrong password")
+    else:
+        _set_setting(cur, "admin_password_hash", db.hash_password(inp.password))
+    token = secrets.token_urlsafe(32)
+    _set_setting(cur, "admin_session", token)
+    con.commit(); con.close()
+    response.set_cookie(ADMIN_COOKIE, token, httponly=True, samesite="lax", max_age=7*24*3600)
+    return {"ok": True, "first_run": first_run}
+
+@app.post("/api/admin/logout")
+def admin_logout(request: Request, response: Response):
+    con = db.connect(); cur = con.cursor()
+    _set_setting(cur, "admin_session", "")
+    con.commit(); con.close()
+    response.delete_cookie(ADMIN_COOKIE)
+    return {"ok": True}
+
+@app.get("/api/admin/summary")
+def admin_summary(request: Request):
+    if not admin_ok(request): raise HTTPException(401, "not signed in")
+    con = db.connect(); cur = con.cursor()
+    cur.execute(db.q("""SELECT b.ref, b.name, b.phone, b.total, b.status, b.created_at,
+                            s.show_date, s.show_time, m.title
+                        FROM bookings b JOIN showtimes s ON s.id = b.showtime_id
+                        JOIN movies m ON m.id = s.movie_id ORDER BY b.id DESC LIMIT 200"""))
+    bookings = db.rows(cur)
+    for b in bookings:
+        cur.execute(db.q("""SELECT bs.seat FROM booking_seats bs JOIN bookings b2 ON b2.id = bs.booking_id
+                            WHERE b2.ref = %s ORDER BY bs.seat"""), (b["ref"],))
+        b["seats"] = [x[0] for x in cur.fetchall()]
+        cur.execute(db.q("""SELECT c.name, bc.qty FROM booking_combos bc JOIN combos c ON c.id = bc.combo_id
+                            JOIN bookings b2 ON b2.id = bc.booking_id WHERE b2.ref = %s"""), (b["ref"],))
+        b["combos"] = [{"name": n, "qty": qq} for n, qq in cur.fetchall()]
+    cur.execute(db.q("SELECT ref, name, phone, booking_ref, total, status, created_at FROM orders ORDER BY id DESC LIMIT 200"))
+    orders = db.rows(cur)
+    for o in orders:
+        cur.execute(db.q("""SELECT c.name, oi.qty FROM order_items oi JOIN combos c ON c.id = oi.combo_id
+                            JOIN orders o2 ON o2.id = oi.order_id WHERE o2.ref = %s"""), (o["ref"],))
+        o["items"] = [{"name": n, "qty": qq} for n, qq in cur.fetchall()]
+    con.close()
+    return {"bookings": bookings, "orders": orders}
+
+class AdminStatusIn(BaseModel):
+    kind: str
+    ref: str
+    status: str
+
+@app.post("/api/admin/status")
+def admin_status(inp: AdminStatusIn, request: Request):
+    if not admin_ok(request): raise HTTPException(401, "not signed in")
+    if inp.kind not in ("booking", "order"): raise HTTPException(400, "bad kind")
+    if inp.status not in ADMIN_STATUSES: raise HTTPException(400, "bad status")
+    tbl = "bookings" if inp.kind == "booking" else "orders"
+    con = db.connect(); cur = con.cursor()
+    cur.execute(db.q(f"UPDATE {tbl} SET status = %s WHERE ref = %s"), (inp.status, inp.ref))
+    if cur.rowcount == 0:
+        con.close(); raise HTTPException(404, "not found")
+    con.commit(); con.close()
+    return {"ok": True}
 
 # ---------- helpers ----------
 def current_user(request: Request):
@@ -132,7 +281,8 @@ def signup(inp: SignupIn, response: Response):
     return {"user": {"id": uid, "name": inp.name.strip(), "email": email, "phone": inp.phone.strip()}}
 
 @app.post("/api/auth/login")
-def login(inp: LoginIn, response: Response):
+def login(inp: LoginIn, response: Response, request: Request):
+    rate_limit(request, "login", 10, 300)
     con = db.connect(); cur = con.cursor()
     cur.execute(db.q("SELECT id, name, email, phone, password_hash FROM users WHERE email = %s"), (inp.email.strip().lower(),))
     r = cur.fetchone()
@@ -169,6 +319,7 @@ class BookingIn(BaseModel):
 
 @app.post("/api/bookings", status_code=201)
 def book(inp: BookingIn, request: Request):
+    rate_limit(request, "book", 20, 300)
     seats = sorted({s.strip().upper() for s in inp.seats})
     for s in seats:
         if not re.fullmatch(r"[A-F]([1-9]|10)", s):
@@ -205,6 +356,20 @@ def book(inp: BookingIn, request: Request):
         for cid, qty in clean_combos.items():
             cur.execute(db.q("INSERT INTO booking_combos (booking_id, combo_id, qty) VALUES (%s,%s,%s)"), (bid, cid, qty))
         con.commit()
+        try:
+            combo_lines = []
+            if clean_combos:
+                marks = ",".join(["%s"] * len(clean_combos)) if db.USE_PG else ",".join(["?"] * len(clean_combos))
+                cur.execute(f"SELECT id, name FROM combos WHERE id IN ({marks})", list(clean_combos))
+                for cid, cname in cur.fetchall():
+                    combo_lines.append(f"{cname} x{clean_combos[cid]}")
+            send_alert(f"New booking {ref} - Cinema",
+                       f"New ticket booking on Cinema\n\nReference: {ref}\nName: {inp.name.strip()}\nPhone: {inp.phone.strip()}\n"
+                       f"Movie: {st['title']}\nDate: {st['show_date']} {st['show_time']}\nSeats: {', '.join(seats)}\n"
+                       + (f"Snacks: {', '.join(combo_lines)}\n" if combo_lines else "")
+                       + f"Total: {total} EGP")
+        except Exception as e:
+            print("alert prep failed:", e)
         return {"ref": ref, "movie": st["title"], "date": st["show_date"], "time": st["show_time"],
                 "seats": seats, "name": inp.name.strip(), "total": total}
     except HTTPException:
@@ -239,6 +404,7 @@ class OrderIn(BaseModel):
 
 @app.post("/api/orders", status_code=201)
 def order(inp: OrderIn, request: Request):
+    rate_limit(request, "book", 20, 300)
     items = {int(k): int(v) for k, v in inp.items.items() if int(v) > 0}
     if not items: raise HTTPException(400, "Pick at least one item.")
     if not PHONE_RE.fullmatch(inp.phone): raise HTTPException(400, "bad phone")
@@ -261,6 +427,17 @@ def order(inp: OrderIn, request: Request):
         for cid, qty in items.items():
             cur.execute(db.q("INSERT INTO order_items (order_id, combo_id, qty) VALUES (%s,%s,%s)"), (oid, cid, qty))
         con.commit()
+        try:
+            marks = ",".join(["%s"] * len(items)) if db.USE_PG else ",".join(["?"] * len(items))
+            cur.execute(f"SELECT id, name FROM combos WHERE id IN ({marks})", list(items))
+            names = dict(cur.fetchall())
+            lines = ", ".join(f"{names[cid]} x{qty}" for cid, qty in items.items())
+            send_alert(f"New snack order {ref} - Cinema",
+                       f"New snack order on Cinema\n\nReference: {ref}\nName: {inp.name.strip()}\nPhone: {inp.phone.strip()}\n"
+                       + (f"For ticket: {inp.booking_ref.strip().upper()}\n" if inp.booking_ref else "")
+                       + f"Items: {lines}\nTotal: {total} EGP")
+        except Exception as e:
+            print("alert prep failed:", e)
         return {"ref": ref, "total": total, "name": inp.name.strip(),
                 "items": [{"combo_id": cid, "qty": qty} for cid, qty in items.items()]}
     except HTTPException:
