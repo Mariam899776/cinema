@@ -59,14 +59,21 @@ def send_alert(subject, body):
     if not (sender and pw and to):
         return
     def _send():
+        msg = ("From: %s\r\nTo: %s\r\nSubject: %s\r\n"
+               "Content-Type: text/plain; charset=utf-8\r\n\r\n%s" % (sender, to, subject, body)).encode("utf-8")
         try:
-            msg = ("From: %s\r\nTo: %s\r\nSubject: %s\r\n"
-                   "Content-Type: text/plain; charset=utf-8\r\n\r\n%s" % (sender, to, subject, body)).encode("utf-8")
             with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as s:
                 s.login(sender, pw)
                 s.sendmail(sender, [to], msg)
         except Exception as e:
-            print("alert email failed:", e)
+            print("alert email 465 failed:", e)
+            try:
+                with smtplib.SMTP("smtp.gmail.com", 587, timeout=20) as s:
+                    s.starttls()
+                    s.login(sender, pw)
+                    s.sendmail(sender, [to], msg)
+            except Exception as e2:
+                print("alert email failed:", e2)
     if os.environ.get("VERCEL"):
         _send()  # serverless: threads die after the response, so send inline
     else:
