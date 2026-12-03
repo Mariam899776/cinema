@@ -67,7 +67,10 @@ def send_alert(subject, body):
                 s.sendmail(sender, [to], msg)
         except Exception as e:
             print("alert email failed:", e)
-    threading.Thread(target=_send, daemon=True).start()
+    if os.environ.get("VERCEL"):
+        _send()  # serverless: threads die after the response, so send inline
+    else:
+        threading.Thread(target=_send, daemon=True).start()
 
 # ---------- admin ----------
 ADMIN_COOKIE = "cinema_admin"

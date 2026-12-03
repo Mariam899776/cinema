@@ -9,7 +9,10 @@ CAIRO = ZoneInfo("Africa/Cairo")
 def connect():
     if USE_PG:
         import psycopg2
-        return psycopg2.connect(DATABASE_URL)
+        url = DATABASE_URL
+        if "neon" in url and "sslmode" not in url:
+            url += ("&" if "?" in url else "?") + "sslmode=require"
+        return psycopg2.connect(url)
     path = os.environ.get("CINEMA_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "cinema.db"))
     con = sqlite3.connect(path)
     con.execute("PRAGMA foreign_keys=ON")
