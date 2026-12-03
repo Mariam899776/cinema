@@ -29,3 +29,7 @@ Open http://localhost:8000
 ## Deploy
 
 Configured for Railway: `railpack.json` carries the start command; set `DATABASE_URL` to a PostgreSQL database.
+
+## Deploy
+
+Deployed on Vercel (serverless) with Neon Postgres.
