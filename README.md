@@ -33,3 +33,4 @@ Configured for Railway: `railpack.json` carries the start command; set `DATABASE
 ## Deploy
 
 Deployed on Vercel (serverless) with Neon Postgres.
+
