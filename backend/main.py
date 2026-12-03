@@ -51,29 +51,58 @@ def startup():
     db.init_and_seed()
 
 # ---------- alert email ----------
-def send_alert(subject, body):
-    """Fire-and-forget Gmail alert; silently off until GMAIL_USER/GMAIL_APP_PASSWORD/NOTIFY_EMAIL are set."""
+def _send_via_resend(subject, body, to):
+    """Resend HTTP API (works from serverless hosts that block outbound SMTP)."""
+    import json, urllib.request
+    key = os.environ.get("RESEND_API_KEY")
+    if not key:
+        return False
+    payload = json.dumps({
+        "from": "Cinema Alerts <onboarding@resend.dev>",
+        "to": [to],
+        "subject": subject,
+        "text": body,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.resend.com/emails", data=payload,
+        headers={"Authorization": "Bearer " + key, "Content-Type": "application/json", "User-Agent": "cinema-app/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            r.read()
+        return True
+    except Exception as e:
+        print("alert email resend failed:", e)
+        return False
+
+def _send_via_gmail(subject, body, to):
     sender = os.environ.get("GMAIL_USER")
     pw = os.environ.get("GMAIL_APP_PASSWORD")
-    to = os.environ.get("NOTIFY_EMAIL")
-    if not (sender and pw and to):
+    if not (sender and pw):
         return
-    def _send():
-        msg = ("From: %s\r\nTo: %s\r\nSubject: %s\r\n"
-               "Content-Type: text/plain; charset=utf-8\r\n\r\n%s" % (sender, to, subject, body)).encode("utf-8")
+    msg = ("From: %s\r\nTo: %s\r\nSubject: %s\r\n"
+           "Content-Type: text/plain; charset=utf-8\r\n\r\n%s" % (sender, to, subject, body)).encode("utf-8")
+    try:
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as s:
+            s.login(sender, pw)
+            s.sendmail(sender, [to], msg)
+    except Exception as e:
+        print("alert email 465 failed:", e)
         try:
-            with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as s:
+            with smtplib.SMTP("smtp.gmail.com", 587, timeout=20) as s:
+                s.starttls()
                 s.login(sender, pw)
                 s.sendmail(sender, [to], msg)
-        except Exception as e:
-            print("alert email 465 failed:", e)
-            try:
-                with smtplib.SMTP("smtp.gmail.com", 587, timeout=20) as s:
-                    s.starttls()
-                    s.login(sender, pw)
-                    s.sendmail(sender, [to], msg)
-            except Exception as e2:
-                print("alert email failed:", e2)
+        except Exception as e2:
+            print("alert email failed:", e2)
+
+def send_alert(subject, body):
+    """Fire-and-forget alert; Resend API first, Gmail SMTP fallback; silently off until configured."""
+    to = os.environ.get("NOTIFY_EMAIL")
+    if not to:
+        return
+    def _send():
+        if not _send_via_resend(subject, body, to):
+            _send_via_gmail(subject, body, to)
     if os.environ.get("VERCEL"):
         _send()  # serverless: threads die after the response, so send inline
     else:
