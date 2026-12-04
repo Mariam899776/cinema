@@ -1,0 +1,4 @@
+fastapi>=0.110,<0.130
+uvicorn[standard]
+psycopg2-binary
+tzdata
